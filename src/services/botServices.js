@@ -1,8 +1,6 @@
 const catalog = require('../data/catalog');
 const Order = require('../models/Order');
-
-// Estado en memoria por teléfono para la v1.0 (luego se puede mover a MongoDB)
-const sessions = new Map();
+const Session = require('../models/Session');
 
 function formatCatalog() {
   const lines = catalog.map(
@@ -12,7 +10,32 @@ function formatCatalog() {
     '¡Hola! Este es nuestro catálogo disponible:',
     ...lines,
     '',
-    'Responde con el *código* y la *cantidad* (ejemplo: *P1 2*) para crear tu pedido, o escribe *menu* para ver esto de nuevo.'
+    'Envía *código y cantidad* (ej: *P1 2*) para agregar al carrito.',
+    'Comandos útiles: *carrito*, *vaciar*, *listo* (para cerrar pedido) o *menu*.'
+  ].join('\n');
+}
+
+function calculateTotal(cart) {
+  return Number(
+    cart.reduce((acc, item) => acc + item.price * item.quantity, 0).toFixed(2)
+  );
+}
+
+function formatCart(cart) {
+  if (!cart.length) {
+    return 'Tu carrito está vacío. Envía algo como *P1 2* para agregar un producto.';
+  }
+  const lines = cart.map(
+    (item) =>
+      `• ${item.quantity}x ${item.name} (${item.code}) - $${(item.price * item.quantity).toFixed(2)}`
+  );
+  const total = calculateTotal(cart);
+  return [
+    '🛒 *Tu carrito actual:*',
+    ...lines,
+    `Subtotal: *$${total.toFixed(2)}*`,
+    '',
+    'Agrega más productos (ej: *P3 1*) o escribe *LISTO* para continuar.'
   ].join('\n');
 }
 
@@ -31,77 +54,143 @@ function parseOrderInput(text) {
   return { product, quantity };
 }
 
+function addItemToCart(cart, { product, quantity }) {
+  const existing = cart.find((item) => item.code === product.code);
+  if (existing) {
+    existing.quantity += quantity;
+  } else {
+    cart.push({
+      code: product.code,
+      name: product.name,
+      price: product.price,
+      quantity
+    });
+  }
+}
+
+async function resetSession(session, step = 'CART') {
+  session.step = step;
+  session.cart = [];
+  session.customerName = '';
+  session.deliveryAddress = '';
+  await session.save();
+}
+
 async function handleIncomingMessage({ from, text }) {
   const cleanText = (text || '').trim();
   const lower = cleanText.toLowerCase();
 
-  if (!sessions.has(from)) {
-    sessions.set(from, { step: 'BROWSING', draft: null });
+  let session = await Session.findOne({ phone: from });
+  if (!session) {
+    session = await Session.create({ phone: from, step: 'CART', cart: [] });
   }
 
-  const session = sessions.get(from);
-
   if (['hola', 'menu', 'menú', 'catalogo', 'catálogo', 'inicio'].includes(lower)) {
-    session.step = 'SELECTING';
-    session.draft = null;
+    session.step = 'CART';
+    await session.save();
     return formatCatalog();
   }
 
-  if (session.step === 'AWAITING_CONFIRMATION' && session.draft) {
-    if (['si', 'sí', 'confirmar', 'ok'].includes(lower)) {
-      const { product, quantity } = session.draft;
-      const total = Number((product.price * quantity).toFixed(2));
-
-      const savedOrder = await Order.create({
-        customerPhone: from,
-        items: [
-          {
-            code: product.code,
-            name: product.name,
-            price: product.price,
-            quantity
-          }
-        ],
-        total,
-        status: 'pendiente'
-      });
-
-      session.step = 'SELECTING';
-      session.draft = null;
-
-      return [
-        '¡Pedido registrado con éxito!',
-        `ID: *${savedOrder._id}*`,
-        `Producto: ${quantity}x ${product.name}`,
-        `Total: *$${total.toFixed(2)}*`,
-        'Escribe *menu* si deseas hacer otro pedido.'
-      ].join('\n');
-    }
-
-    if (['no', 'cancelar'].includes(lower)) {
-      session.step = 'SELECTING';
-      session.draft = null;
-      return 'Pedido cancelado. Escribe *menu* para ver el catálogo o envía otro código y cantidad.';
-    }
-
-    return 'Por favor responde *SI* para confirmar el pedido o *NO* para cancelarlo.';
+  if (['cancelar', 'vaciar'].includes(lower)) {
+    await resetSession(session, 'CART');
+    return 'Listo, reinicié tu carrito y proceso. Escribe *menu* cuando quieras ver el catálogo.';
   }
 
-  const parsed = parseOrderInput(cleanText);
-  if (parsed) {
-    const subtotal = Number((parsed.product.price * parsed.quantity).toFixed(2));
-    session.draft = parsed;
+  if (lower === 'carrito') {
+    return formatCart(session.cart);
+  }
+
+  if (session.step === 'AWAITING_NAME') {
+    if (cleanText.length < 2) {
+      return 'Por favor indícame tu *nombre* para registrar el pedido.';
+    }
+    session.customerName = cleanText;
+    session.step = 'AWAITING_ADDRESS';
+    await session.save();
+    return `Gracias, *${session.customerName}*. ¿Cuál es tu *dirección o zona de entrega*?`;
+  }
+
+  if (session.step === 'AWAITING_ADDRESS') {
+    if (cleanText.length < 4) {
+      return 'Por favor escribe una *dirección o zona de entrega* válida.';
+    }
+    session.deliveryAddress = cleanText;
     session.step = 'AWAITING_CONFIRMATION';
+    await session.save();
+
+    const total = calculateTotal(session.cart);
+    const itemsSummary = session.cart
+      .map((i) => `${i.quantity}x ${i.name}`)
+      .join(', ');
 
     return [
-      'Resumen de tu pedido:',
-      `${parsed.quantity}x ${parsed.product.name} = *$${subtotal.toFixed(2)}*`,
+      '📋 *Resumen final del pedido:*',
+      `Cliente: ${session.customerName}`,
+      `Teléfono: ${from}`,
+      `Entrega: ${session.deliveryAddress}`,
+      `Productos: ${itemsSummary}`,
+      `Total a pagar: *$${total.toFixed(2)}*`,
       '',
       '¿Confirmas el pedido? Responde *SI* o *NO*.'
     ].join('\n');
   }
 
-  return 'No entendí tu mensaje. Escribe *menu* para ver el catálogo o envía algo como *P1 2*.';
+  if (session.step === 'AWAITING_CONFIRMATION') {
+    if (['si', 'sí', 'confirmar', 'ok'].includes(lower)) {
+      const total = calculateTotal(session.cart);
+
+      const savedOrder = await Order.create({
+        customerPhone: from,
+        customerName: session.customerName,
+        deliveryAddress: session.deliveryAddress,
+        items: session.cart,
+        total,
+        status: 'confirmado'
+      });
+
+      await resetSession(session, 'CART');
+
+      return [
+        '✅ *¡Pedido confirmado y guardado!*',
+        `ID: *${savedOrder._id}*`,
+        `Cliente: ${savedOrder.customerName}`,
+        `Total: *$${total.toFixed(2)}*`,
+        'Escribe *menu* si deseas hacer otro pedido.'
+      ].join('\n');
+    }
+
+    if (['no'].includes(lower)) {
+      await resetSession(session, 'CART');
+      return 'Pedido cancelado. Escribe *menu* para empezar de nuevo.';
+    }
+
+    return 'Por favor responde *SI* para confirmar o *NO* para cancelar.';
+  }
+
+  if (['listo', 'pedir', 'finalizar', 'comprar'].includes(lower)) {
+    if (!session.cart.length) {
+      return 'Aún no tienes productos en tu carrito. Envía algo como *P1 2* y luego escribe *LISTO*.';
+    }
+    session.step = 'AWAITING_NAME';
+    await session.save();
+    return '¡Perfecto! ¿A qué *nombre* ponemos el pedido?';
+  }
+
+  const parsed = parseOrderInput(cleanText);
+  if (parsed) {
+    addItemToCart(session.cart, parsed);
+    session.step = 'CART';
+    await session.save();
+
+    const total = calculateTotal(session.cart);
+    return [
+      `Agregado: *${parsed.quantity}x ${parsed.product.name}*.`,
+      `Subtotal acumulado: *$${total.toFixed(2)}*.`,
+      'Agrega otro producto (ej: *P2 1*) o escribe *LISTO* para ingresar tus datos de entrega.'
+    ].join('\n');
+  }
+
+  return 'No entendí tu mensaje. Envía *código y cantidad* (ej: *P1 2*), *carrito*, *listo* o *menu*.';
 }
 
 module.exports = { handleIncomingMessage };

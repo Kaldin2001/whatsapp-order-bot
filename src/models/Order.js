@@ -13,12 +13,14 @@ const orderItemSchema = new mongoose.Schema(
 const orderSchema = new mongoose.Schema(
   {
     customerPhone: { type: String, required: true },
+    customerName: { type: String, required: true },
+    deliveryAddress: { type: String, required: true },
     items: { type: [orderItemSchema], required: true },
     total: { type: Number, required: true },
     status: {
       type: String,
       enum: ['pendiente', 'confirmado', 'entregado', 'cancelado'],
-      default: 'pendiente'
+      default: 'confirmado'
     }
   },
   { timestamps: true }
